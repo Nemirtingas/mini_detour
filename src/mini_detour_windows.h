@@ -79,9 +79,18 @@ static void _ForEachProcessThread(ACCESS_MASK access, Keep keep)
 
 // Suspends the other threads of the process while hooked code is written: a thread running the bytes being written
 // could execute half of the old and half of the new instructions.
+// While threads are suspended: no allocation, no STL container (MSVC Debug locks std::_Lockit), no hookable call.
 class OtherThreadsFreezer_t
 {
-    std::vector<HANDLE> _Threads;
+    struct Thread_t
+    {
+        HANDLE Handle;
+        bool Suspended;
+    };
+
+    Thread_t *_Threads;
+    size_t _Count;
+    size_t _Capacity;
 
     static uintptr_t _InstructionPointer(CONTEXT const &context)
     {
@@ -95,8 +104,7 @@ class OtherThreadsFreezer_t
     }
 
     // Suspends every other thread. Fails if one of them is inside the code (at its first byte is fine, the instruction
-    // there is replaced as a whole). No heap allocation is done while threads are suspended: one of them can hold the
-    // heap lock. The threads are counted first, a thread created in the meantime makes this attempt fail.
+    // there is replaced as a whole). Fails too if threads were created since they were counted.
     bool _TryFreeze(uintptr_t code, size_t size)
     {
         const DWORD access = THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION;
@@ -108,47 +116,65 @@ class OtherThreadsFreezer_t
                 ++threadCount;
                 return false;
             });
-        _Threads.reserve(threadCount + 8);
 
+        _Capacity = threadCount + 8;
+        _Threads  = static_cast<Thread_t *>(HeapAlloc(GetProcessHeap(), 0, _Capacity * sizeof(Thread_t)));
+        _Count    = 0;
+        if (_Threads == nullptr)
+        {
+            _Capacity = 0;
+            return false;
+        }
+
+        // Every handle is kept, closed by Unfreeze: CloseHandle can be hooked.
         const DWORD currentThreadId = GetCurrentThreadId();
         bool inside                 = false;
-        bool tooMany                = false;
-        _ForEachProcessThread(
-            access,
-            [&](HANDLE thread)
+        HANDLE previous             = nullptr;
+        HANDLE thread;
+        while (NtGetNextThread(GetCurrentProcess(), previous, access, 0, 0, &thread) >= 0)
+        {
+            Thread_t &entry = _Threads[_Count++];
+            entry.Handle    = thread;
+            entry.Suspended = false;
+            previous        = thread;
+
+            if (_Count == _Capacity)
+                return false;
+
+            if (GetThreadId(thread) == currentThreadId)
+                continue;
+
+            // A thread that is exiting can't be suspended: it doesn't need to be.
+            if (SuspendThread(thread) == (DWORD)-1)
+                continue;
+
+            entry.Suspended = true;
+
+            // GetThreadContext also waits for the suspension to be effective.
+            CONTEXT context;
+            context.ContextFlags = CONTEXT_CONTROL;
+            if (GetThreadContext(thread, &context))
             {
-                if (GetThreadId(thread) == currentThreadId)
-                    return false;
+                const uintptr_t ip = _InstructionPointer(context);
+                if (ip > code && ip < code + size)
+                    inside = true;
+            }
+        }
 
-                if (_Threads.size() == _Threads.capacity())
-                {
-                    tooMany = true;
-                    return false;
-                }
-
-                // A thread that is exiting can't be suspended: it doesn't need to be.
-                if (SuspendThread(thread) == (DWORD)-1)
-                    return false;
-
-                _Threads.push_back(thread);
-
-                // GetThreadContext also waits for the suspension to be effective.
-                CONTEXT context;
-                context.ContextFlags = CONTEXT_CONTROL;
-                if (GetThreadContext(thread, &context))
-                {
-                    const uintptr_t ip = _InstructionPointer(context);
-                    if (ip > code && ip < code + size)
-                        inside = true;
-                }
-
-                return true;
-            });
-
-        return !inside && !tooMany;
+        return !inside;
     }
 
   public:
+    OtherThreadsFreezer_t()
+        : _Threads(nullptr)
+        , _Count(0)
+        , _Capacity(0)
+    {
+    }
+
+    OtherThreadsFreezer_t(OtherThreadsFreezer_t const &)            = delete;
+    OtherThreadsFreezer_t &operator=(OtherThreadsFreezer_t const &) = delete;
+
     ~OtherThreadsFreezer_t() { Unfreeze(); }
 
     // Retries a few times when a thread is inside the code: it is most likely only passing through.
@@ -166,17 +192,25 @@ class OtherThreadsFreezer_t
         return false;
     }
 
-    // Every thread is resumed before the handles are closed: CloseHandle can be hooked, and its detour must not run
-    // while threads are still suspended (one of them could hold a lock it needs).
+    // Every thread is resumed before the handles are closed: CloseHandle can be hooked.
     void Unfreeze()
     {
-        for (auto thread : _Threads)
-            ResumeThread(thread);
+        if (_Threads == nullptr)
+            return;
 
-        for (auto thread : _Threads)
-            CloseHandle(thread);
+        for (size_t i = 0; i < _Count; ++i)
+        {
+            if (_Threads[i].Suspended)
+                ResumeThread(_Threads[i].Handle);
+        }
 
-        _Threads.clear();
+        for (size_t i = 0; i < _Count; ++i)
+            CloseHandle(_Threads[i].Handle);
+
+        HeapFree(GetProcessHeap(), 0, _Threads);
+        _Threads  = nullptr;
+        _Count    = 0;
+        _Capacity = 0;
     }
 };
 
